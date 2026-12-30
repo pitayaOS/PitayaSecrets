@@ -1,0 +1,5 @@
+# Copyright 2026 Alex Garcia
+# SPDX-License-Identifier: Apache-2.0
+/build/
+.DS_Store
+xcuserdata/
