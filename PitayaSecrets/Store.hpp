@@ -16,7 +16,7 @@
 #include <sys/vnode.h>
 #include "KernelCrypto.h"
 
-enum { kRecords = 16, kRecordMax = 0x23000, kFileMax = 2400 * 1024, kWaitSeconds = 300, kTries = 10 };         /* AppleVirtualPlatform makes no larger record */
+enum { kRecords = 16, kRecordMax = 0x23000, kFileMax = 2400 * 1024, kWaitSeconds = 300, kTries = 10, kGoneTries = 20 };         /* AppleVirtualPlatform makes no larger record */
 static constexpr uint64_t kGenerationMax = 1ull << 63;          /* no machine writes so often: a larger one is no file of ours, and the next one would soon be 0 again */
 struct Record { uint32_t number, size; void *data; };
 
@@ -61,13 +61,16 @@ digest(const uint8_t *data, size_t n, uint8_t *out)
 	SHA256_Final(out, &c);
 }
 
-/* Whether the volume itself is there and can be written to, not only the empty folder on the system volume. */
+/* What mounted() finds, beside the numbers of errno: no root volume; only the empty folder on the system volume; nothing can be written */
+enum { kNoRoot = 1000, kNotMounted = 1001, kReadOnly = 1002 };
+
+/* Whether the volume itself is there and can be written to. */
 bool
 Store::mounted(int *why)
 {
 	vnode_t v = vfs_rootvnode();
 	if (v == nullptr) {                                     /* no root volume yet: no path may be looked up */
-		*why = 1000;
+		*why = kNoRoot;
 		return false;
 	}
 	vnode_put(v);
@@ -75,7 +78,7 @@ Store::mounted(int *why)
 	vfs_context_t context = vfs_context_create(nullptr);
 	bool good = false;
 	if ((*why = vnode_lookup(kFolder, 0, &v, context)) == 0) {
-		*why = !vnode_isvroot(v) ? 1001 : vnode_vfsisrdonly(v) ? 1002 : 0;
+		*why = !vnode_isvroot(v) ? kNotMounted : vnode_vfsisrdonly(v) ? kReadOnly : 0;
 		good = *why == 0;
 		vnode_put(v);
 	}
@@ -320,14 +323,18 @@ Store::save()
 	return e == 0;
 }
 
-/* Waits for the volume, then reads what is there. Every thread that needs the key or the records calls it; the first one does it. */
+/* Waits for the volume, then reads what is there. Every thread that needs the key or the records calls it; the first one does it.
+ * If the root volume was there and stays away for two seconds, the machine goes down, and there is nothing left to wait for: Apple's key store
+ * waits behind this one, and the kernel ends with a panic if that takes 30 s. It goes on as after a wait in vain, with a key in memory alone and
+ * without a write. An error in place of the key would not do: Apple's xART answers one with a panic. */
 void
 Store::ready()
 {
 	IOLockLock(lock);
 	if (how == kNotYet) {
 		int waited = 0, tries = 0, why = 0, said = 0, e[2] = { ENXIO, ENXIO };
-		bool known = false;
+		bool known = false, hadRoot = false;
+		int gone = 0;                                   /* tries, one behind the other, without the root volume that was there */
 		OSDictionary *match = IOService::resourceMatching("IOBSD");     /* before that the file system's own locks are not made */
 		IOService *bsd = match != nullptr ? IOService::waitForMatchingService(match) : nullptr;
 		OSSafeReleaseNULL(match);
@@ -335,6 +342,8 @@ Store::ready()
 		/* A file that could not be read may be the newer one, and nothing in the other one tells. So it is tried again. */
 		while (!known && tries < kTries && waited < kWaitSeconds * 10) {
 			if (mounted(&why)) {
+				hadRoot = true;
+				gone = 0;
 				for (int i = 0; i < 2; i++) {
 					if (e[i] != 0) {                /* what was good once is held */
 						e[i] = load(i);
@@ -354,6 +363,12 @@ Store::ready()
 					IOLog("PitayaSecrets: waiting for the volume: %d\n", said = why);
 				}
 				waited++;
+				hadRoot = hadRoot || why != kNoRoot;
+				gone = hadRoot && why == kNoRoot ? gone + 1 : 0;
+				if (gone >= kGoneTries) {
+					IOLog("PitayaSecrets: the machine goes down, and the volume was not there\n");
+					break;
+				}
 			}
 			if (!known) {
 				IOSleep(100);

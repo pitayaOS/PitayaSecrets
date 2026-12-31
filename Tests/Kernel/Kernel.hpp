@@ -141,6 +141,7 @@ struct Volume {
 	bool rightsStay = false, rightsHidden = false;  /* they cannot be changed; they cannot be read */
 	int rightsSet = 0;
 	std::string written;                            /* the file that was changed and is not on the drive yet */
+	unsigned rootFrom = 0, rootTo = 0, rootBack = 0;        /* if rootTo is not 0: after so many milliseconds the root volume is there, gone, and there again (0: never) */
 	int noFullSync = 0;                             /* the drive's answer to F_FULLFSYNC, if it does not know that */
 	int steps = 0, goes = 0, comes = 0;             /* the volume is away from the lookup or opening `goes` until the one `comes` */
 	struct Reads { int good, bad; };
@@ -156,6 +157,9 @@ inline void IOSleep(unsigned milliseconds)
 {
 	std::lock_guard<std::mutex> g(volume.gate);
 	volume.slept += milliseconds;
+	if (volume.rootTo != 0) {
+		volume.root = volume.slept >= volume.rootFrom && (volume.slept < volume.rootTo || (volume.rootBack != 0 && volume.slept >= volume.rootBack));
+	}
 	if (volume.comesAfter != 0 && volume.slept >= volume.comesAfter) {
 		volume.mounted = true;
 	}

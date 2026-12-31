@@ -869,6 +869,67 @@ sameKeys()
 	}
 }
 
+/* The machine goes down while the volume is still waited for, as at the end of the installer's second stage, which has no such volume: the wait
+ * ends in time for the kernel, the key store gets an AES that works and no error, and neither file is made or changed. As long as the root volume
+ * may still come, or comes back at once, nobody is given a new key */
+static void
+goesDown()
+{
+	Bytes clear = pattern(32, 1), zero(16);
+	auto numbered = [&](Machine &m, const Bytes &key) { return bothWays(m.aes, keyOf(Bytes(32), 5), nullptr, clear, aes(kCCEncrypt, machineKey(key, 5, 32), zero, clear)); };
+	for (bool files : { true, false }) {
+		for (unsigned from : { 0u, 5000u }) {
+			volume.files.clear();
+			if (files) { twoFiles(1); }
+			const auto before = volume.files;
+			volume.mounted = false;
+			volume.root = from == 0;
+			volume.rootFrom = from;
+			volume.rootTo = 60000;
+			{
+				Machine m;
+				CHECK(!m.kept() && gStore.how == Store::kMemoryOnly && volume.slept >= 60000 && volume.slept <= 62100);
+				CHECK(m.records->registered && m.key() != kKey && numbered(m, m.key()) && m.holds({}));
+				CHECK(m.write(1, pattern(5, 1)) == kIOReturnSuccess && m.read(1) == pattern(5, 1) && volume.files == before);
+			}
+			volume.rootTo = 0;
+			volume.root = volume.mounted = true;
+			Machine m;
+			CHECK(m.kept() && (files ? m.key() == kKey && m.holds(kNewer) && volume.files == before : m.holds({})));
+		}
+	}
+
+	/* The root volume comes late, or is away for a moment: the old key, and not one more */
+	for (int late : { 1, 0 }) {
+		twoFiles(1);
+		const auto before = volume.files;
+		volume.mounted = false;
+		volume.root = !late;
+		volume.rootFrom = late ? 200000 : 0;
+		volume.rootTo = late ? 1000000 : 60000;
+		volume.rootBack = late ? 0 : 61900;
+		volume.comesAfter = 250000;
+		{
+			Machine m;
+			CHECK(m.kept() && m.key() == kKey && m.holds(kNewer) && volume.slept == 250000 && volume.files == before && numbered(m, kKey));
+		}
+		volume.rootFrom = volume.rootTo = volume.rootBack = volume.comesAfter = 0;
+		volume.root = volume.mounted = true;
+	}
+
+	/* A write when the volume is gone already: refused, and the next start has everything as it was before */
+	twoFiles(1);
+	const auto before = volume.files;
+	{
+		Machine m;
+		volume.root = false;
+		CHECK(m.write(7, pattern(9, 4)) == kIOReturnIOError && m.holds(kNewer) && volume.files == before);
+		volume.root = true;
+	}
+	Machine m;
+	CHECK(m.kept() && m.key() == kKey && m.holds(kNewer) && volume.files == before);
+}
+
 /* Before the volume is there: the AES shows itself and works with a key that it is given; a key by number and the records wait */
 static void
 beforeTheVolume()
@@ -957,6 +1018,7 @@ allTests()
 	refusals();
 	sameKeys();
 	beforeTheVolume();
+	goesDown();
 	classes();
 	quiet();
 	puts(wrong ? "WRONG" : "good");
